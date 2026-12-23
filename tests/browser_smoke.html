@@ -1,0 +1,54 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Blood Web counter browser smoke</title>
+  <link rel="stylesheet" href="../dist/counter.css">
+</head>
+<body>
+  <div id="app"></div>
+  <pre id="result">PENDING</pre>
+  <script type="module">
+    import { boot } from '../js/runtime.js'
+
+    const result = document.getElementById('result')
+    try {
+      await boot({ wasmUrl: '../dist/app.wasm' })
+      const byText = (label) => [...document.querySelectorAll('button')].find((b) => b.textContent === label)
+      const value = () => document.querySelector('.value')
+      const visibleHint = () => {
+        const branch = [...document.querySelectorAll('[data-wb-branch]')].find((b) => !b.hasAttribute('hidden'))
+        return branch.querySelector('.hint').textContent
+      }
+      const expect = (cond, message) => { if (!cond) throw new Error(message) }
+
+      expect(value().textContent === 'Count: 0', 'initial count')
+      expect(byText('Decrement').hasAttribute('disabled'), 'decrement disabled at 0')
+      expect(!value().classList.contains('bump'), 'no bump at 0')
+      expect(visibleHint() === 'Press Increment to start.', 'initial hint')
+
+      byText('Increment').click()
+      expect(value().textContent === 'Count: 1', 'count after increment')
+      expect(value().classList.contains('bump'), 'bump after increment')
+      expect(!byText('Decrement').hasAttribute('disabled'), 'decrement enabled at 1')
+      expect(visibleHint() === 'Nice — it moves!', 'hint after increment')
+
+      byText('Decrement').click()
+      expect(value().textContent === 'Count: 0', 'count after decrement')
+      byText('Decrement').click()
+      expect(value().textContent === 'Count: 0', 'clamped at 0')
+
+      byText('Increment').click()
+      byText('Increment').click()
+      expect(value().textContent === 'Count: 2', 'count after two increments')
+      byText('Reset').click()
+      expect(value().textContent === 'Count: 0', 'count after reset')
+      expect(visibleHint() === 'Press Increment to start.', 'hint after reset')
+
+      result.textContent = 'PASS'
+    } catch (err) {
+      result.textContent = 'FAIL ' + (err && err.stack || err)
+    }
+  </script>
+</body>
+</html>

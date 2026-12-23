@@ -1,0 +1,14 @@
+<section class="counter">
+  <h1>Blood Counter</h1>
+  <p class="value" [class.bump]="count.get() > 0">Count: {{ count.get() }}</p>
+  <div class="actions">
+    <button class="primary" (click)="increment()">Increment</button>
+    <button (click)="decrement()" [disabled]="count.get() == 0">Decrement</button>
+    <button class="ghost" (click)="reset()">Reset</button>
+  </div>
+  @if (count.get() > 0) {
+    <p class="hint">Nice — it moves!</p>
+  } @else {
+    <p class="hint">Press Increment to start.</p>
+  }
+</section>

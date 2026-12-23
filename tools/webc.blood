@@ -1,0 +1,1958 @@
+/// webc -- the Blood Web component template compiler (written in Blood).
+///
+/// Reads a component triplet:
+///
+///     counter/counter.blood   state struct + methods (hand written, normal Blood)
+///     counter/counter.html    template (Angular-ish: {{ }}, [attr], [class.x], (event), @if/@else)
+///     counter/counter.css     component-scoped styles
+///
+/// and writes:
+///
+///     gen/counter.gen.blood   typed Blood DOM bindings, handlers, mount/dispatch exports
+///     dist/counter.css        selector-rewritten component CSS
+///
+/// The generated Blood uses only the `web` runtime (`Signal`, `Dom`) and `std.hot` handles.
+namespace blood_webc
+
+// ── Errors ──────────────────────────────────────────────────────────────────
+
+pub struct WebcError {
+    pub message: str,
+}
+
+fn mkerr(msg: str) -> WebcError {
+    WebcError { message: msg.clone() }
+}
+
+// ── Byte helpers ────────────────────────────────────────────────────────────
+
+fn is_ws_byte(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 || b == 11u8 || b == 12u8
+}
+
+fn is_alpha_byte(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+}
+
+fn is_digit_byte(b: u8) -> bool {
+    b >= 48u8 && b <= 57u8
+}
+
+fn is_word_byte(b: u8) -> bool {
+    is_alpha_byte(b) || is_digit_byte(b) || b == 95u8
+}
+
+fn is_tag_char(b: u8) -> bool {
+    is_alpha_byte(b) || is_digit_byte(b) || b == 58u8 || b == 45u8
+}
+
+fn starts_at(s: str, at: u64, lit: str) -> bool {
+    if at > s.len() || lit.len() > s.len() - at {
+        return false
+    }
+    let j: u64 = 0
+    while j < lit.len() {
+        if s.byte(at + j) != lit.byte(j) {
+            return false
+        }
+        j = j + 1
+    }
+    true
+}
+
+fn find_str(s: str, needle: str, from: u64) -> Option<u64> {
+    let n: u64 = s.len()
+    let m: u64 = needle.len()
+    if m == 0 {
+        if from <= n {
+            return .Some(from)
+        }
+        return .None
+    }
+    if from > n || m > n {
+        return .None
+    }
+    let i: u64 = from
+    while i + m <= n {
+        if starts_at(s, i, needle) {
+            return .Some(i)
+        }
+        i = i + 1
+    }
+    .None
+}
+
+fn find_byte(s: str, b: u8, from: u64) -> Option<u64> {
+    let i: u64 = from
+    while i < s.len() {
+        if s.byte(i) == b {
+            return .Some(i)
+        }
+        i = i + 1
+    }
+    .None
+}
+
+fn ascii_lower(s: str) -> str {
+    let out: str = ""
+    let i: u64 = 0
+    while i < s.len() {
+        let c: u8 = s.byte(i)
+        if c >= 65u8 && c <= 90u8 {
+            std.text.push_byte(mut out, c + 32u8)
+        } else {
+            std.text.push_byte(mut out, c)
+        }
+        i = i + 1
+    }
+    out
+}
+
+fn vec_has(xs: Vec<str>, needle: str) -> bool {
+    for x in xs {
+        if x == needle {
+            return true
+        }
+    }
+    false
+}
+
+fn add_unique(mut xs: Vec<str>, value: str) {
+    if !vec_has(xs, value) {
+        xs.push(value.clone())
+    }
+}
+
+fn has_word(raw: str, word: str) -> bool {
+    let n: u64 = raw.len()
+    let m: u64 = word.len()
+    if m == 0 || m > n {
+        return false
+    }
+    let i: u64 = 0
+    while i + m <= n {
+        let before_ok: bool = i == 0 || !is_word_byte(raw.byte(i - 1))
+        if before_ok {
+            let same: bool = true
+            let j: u64 = 0
+            while j < m {
+                if raw.byte(i + j) != word.byte(j) {
+                    same = false
+                    break
+                }
+                j = j + 1
+            }
+            if same {
+                let after: u64 = i + m
+                if after == n || !is_word_byte(raw.byte(after)) {
+                    return true
+                }
+            }
+        }
+        i = i + 1
+    }
+    false
+}
+
+fn is_expr_keyword(word: str) -> bool {
+    word == "true" || word == "false" || word == "if" || word == "else"
+        || word == "match" || word == "move" || word == "mut" || word == "view"
+        || word == "let" || word == "self"
+}
+
+fn split_top_level(s: str, sep: u8) -> Vec<str> {
+    let parts: Vec<str> = []
+    let n: u64 = s.len()
+    let start: u64 = 0
+    let depth: i64 = 0
+    let quote: u8 = 0
+    let i: u64 = 0
+    while i < n {
+        let c: u8 = s.byte(i)
+        if quote != 0 {
+            if c == 92u8 {
+                i = i + 2
+                continue
+            }
+            if c == quote {
+                quote = 0
+            }
+        } else if c == 34u8 || c == 39u8 {
+            quote = c
+        } else if c == 40u8 || c == 91u8 || c == 123u8 {
+            depth = depth + 1
+        } else if c == 41u8 || c == 93u8 || c == 125u8 {
+            depth = depth - 1
+        } else if c == sep && depth == 0 {
+            parts.push(s[start..i].clone())
+            start = i + 1
+        }
+        i = i + 1
+    }
+    let end: u64 = if start > n { n } else { start }
+    parts.push(s[end..n].clone())
+    parts
+}
+
+// ── Template AST ────────────────────────────────────────────────────────────
+
+pub struct Part {
+    pub kind: u8, // 0 = text, 1 = interpolation expression
+    pub text: str,
+}
+
+pub struct TextGroup {
+    pub parts: Vec<Part>,
+}
+
+pub struct Attr {
+    pub name: str,
+    pub value: Option<str>,
+}
+
+pub struct Element {
+    pub tag: str,
+    pub attrs: Vec<Attr>,
+    pub children: Vec<Node>,
+}
+
+pub struct IfNode {
+    pub cond: str,
+    pub then: Vec<Node>,
+    pub otherwise: Vec<Node>,
+}
+
+pub enum Node {
+    El(Element),
+    Text(TextGroup),
+    If(IfNode),
+}
+
+// ── Template parser ─────────────────────────────────────────────────────────
+
+pub struct Parser {
+    pub s: str,
+    pub i: u64,
+}
+
+fn Parser.error(p: Parser, msg: str) -> WebcError {
+    let line: u64 = 1
+    let last_nl: i64 = -1
+    let j: u64 = 0
+    while j < p.i && j < p.s.len() {
+        if p.s.byte(j) == 10u8 {
+            line = line + 1
+            last_nl = j.to_i64()
+        }
+        j = j + 1
+    }
+    let col_i: i64 = p.i.to_i64() - last_nl
+    let col: u64 = col_i.to_u64()
+    // Python: col = i - s.rfind("\n", 0, i); with no newline rfind = -1 -> i + 1.
+    WebcError { message: "${msg} at ${line}:${col}" }
+}
+
+fn Parser.ws(mut p: Parser) {
+    while p.i < p.s.len() && is_ws_byte(p.s.byte(p.i)) {
+        p.i = p.i + 1
+    }
+}
+
+fn Parser.starts(p: Parser, lit: str) -> bool {
+    starts_at(p.s, p.i, lit)
+}
+
+fn Parser.boundary_at(p: Parser, k: u64) -> bool {
+    let j: u64 = p.i + k
+    if j >= p.s.len() {
+        return true
+    }
+    let b: u8 = p.s.byte(j)
+    !(is_word_byte(b) || b == 45u8)
+}
+
+fn Parser.tag_name(mut p: Parser) -> Option<str> {
+    if p.i >= p.s.len() || !is_alpha_byte(p.s.byte(p.i)) {
+        return .None
+    }
+    let start: u64 = p.i
+    p.i = p.i + 1
+    while p.i < p.s.len() && is_tag_char(p.s.byte(p.i)) {
+        p.i = p.i + 1
+    }
+    .Some(p.s[start..p.i].clone())
+}
+
+fn Parser.parse_nodes(mut p: Parser, top: bool) -> Vec<Node> fails { WebcError } {
+    let nodes: Vec<Node> = []
+    while p.i < p.s.len() {
+        if p.starts("<!--") {
+            let end: Option<u64> = find_str(p.s, "-->", p.i + 4)
+            if end.is_none() {
+                fail p.error("unterminated comment")
+            }
+            p.i = (end ?? 0) + 3
+            continue
+        }
+        if p.starts("</") {
+            if top {
+                fail p.error("unexpected closing tag")
+            }
+            return nodes
+        }
+        if p.s.byte(p.i) == 60u8 {
+            let el: Element = p.parse_element()?
+            nodes.push(Node.El(el))
+            continue
+        }
+        if p.starts("@if") && p.boundary_at(3) {
+            let ifn: IfNode = p.parse_if()?
+            nodes.push(Node.If(ifn))
+            continue
+        }
+        if p.starts("@for") && p.boundary_at(4) {
+            fail p.error("@for is not supported in the counter spike")
+        }
+        if p.s.byte(p.i) == 125u8 && !top {
+            return nodes
+        }
+        if p.starts("{{") {
+            let end: Option<u64> = find_str(p.s, "}}", p.i + 2)
+            if end.is_none() {
+                fail p.error("unterminated {{ interpolation }}")
+            }
+            let close: u64 = end ?? 0
+            let expr: str = std.text.trim(p.s[p.i + 2..close].clone())
+            let parts: Vec<Part> = [Part { kind: 1u8, text: expr }]
+            nodes.push(Node.Text(TextGroup { parts }))
+            p.i = close + 2
+            continue
+        }
+        let start: u64 = p.i
+        while p.i < p.s.len() {
+            let c: u8 = p.s.byte(p.i)
+            if c == 60u8 {
+                break
+            }
+            if p.starts("{{") {
+                break
+            }
+            if c == 125u8 && !top {
+                break
+            }
+            if p.starts("@if") && p.boundary_at(3) {
+                break
+            }
+            p.i = p.i + 1
+        }
+        let raw: str = p.s[start..p.i].clone()
+        if raw.len() > 0 {
+            let parts: Vec<Part> = [Part { kind: 0u8, text: raw }]
+            nodes.push(Node.Text(TextGroup { parts }))
+        }
+    }
+    nodes
+}
+
+fn Parser.paren_expr(mut p: Parser) -> str fails { WebcError } {
+    if p.i >= p.s.len() || p.s.byte(p.i) != 40u8 {
+        fail p.error("expected (")
+    }
+    p.i = p.i + 1
+    let start: u64 = p.i
+    let depth: u64 = 1
+    let quote: u8 = 0
+    while p.i < p.s.len() {
+        let c: u8 = p.s.byte(p.i)
+        if quote != 0 {
+            if c == 92u8 {
+                if p.i + 1 < p.s.len() {
+                    p.i = p.i + 2
+                } else {
+                    p.i = p.i + 1
+                }
+                continue
+            }
+            if c == quote {
+                quote = 0
+            }
+        } else if c == 34u8 || c == 39u8 {
+            quote = c
+        } else if c == 40u8 {
+            depth = depth + 1
+        } else if c == 41u8 {
+            depth = depth - 1
+            if depth == 0 {
+                let expr: str = std.text.trim(p.s[start..p.i].clone())
+                p.i = p.i + 1
+                return expr
+            }
+        }
+        p.i = p.i + 1
+    }
+    fail p.error("unterminated (")
+}
+
+fn Parser.parse_if(mut p: Parser) -> IfNode fails { WebcError } {
+    p.i = p.i + 3
+    p.ws()
+    let cond: str = p.paren_expr()?
+    p.ws()
+    if p.i >= p.s.len() || p.s.byte(p.i) != 123u8 {
+        fail p.error("expected { after @if condition")
+    }
+    p.i = p.i + 1
+    let then_nodes: Vec<Node> = p.parse_nodes(false)?
+    if p.i >= p.s.len() || p.s.byte(p.i) != 125u8 {
+        fail p.error("expected } closing @if")
+    }
+    p.i = p.i + 1
+    let otherwise: Vec<Node> = []
+    let save: u64 = p.i
+    p.ws()
+    if p.starts("@else") && p.boundary_at(5) {
+        p.i = p.i + 5
+        p.ws()
+        if p.starts("@if") && p.boundary_at(3) {
+            let nested: IfNode = p.parse_if()?
+            otherwise.push(Node.If(nested))
+        } else {
+            if p.i >= p.s.len() || p.s.byte(p.i) != 123u8 {
+                fail p.error("expected { after @else")
+            }
+            p.i = p.i + 1
+            let else_nodes: Vec<Node> = p.parse_nodes(false)?
+            if p.i >= p.s.len() || p.s.byte(p.i) != 125u8 {
+                fail p.error("expected } closing @else")
+            }
+            p.i = p.i + 1
+            otherwise = group_text(move else_nodes)
+        }
+    } else {
+        p.i = save
+    }
+    IfNode { cond, then: group_text(move then_nodes), otherwise }
+}
+
+fn is_void_tag(tag: str) -> bool {
+    let low: str = ascii_lower(tag)
+    low == "area" || low == "base" || low == "br" || low == "col"
+        || low == "embed" || low == "hr" || low == "img" || low == "input"
+        || low == "link" || low == "meta" || low == "param" || low == "source"
+        || low == "track" || low == "wbr"
+}
+
+fn Parser.parse_element(mut p: Parser) -> Element fails { WebcError } {
+    if p.i >= p.s.len() || p.s.byte(p.i) != 60u8 {
+        fail p.error("expected <")
+    }
+    p.i = p.i + 1
+    let tag: str = p.tag_name() ?? ""
+    if tag.len() == 0 {
+        fail p.error("expected tag name")
+    }
+    let attrs: Vec<Attr> = []
+    let self_closing: bool = false
+    while true {
+        p.ws()
+        if p.i >= p.s.len() {
+            fail p.error("unterminated <${tag}>")
+        }
+        if p.starts("/>") {
+            self_closing = true
+            p.i = p.i + 2
+            break
+        }
+        if p.s.byte(p.i) == 62u8 {
+            p.i = p.i + 1
+            break
+        }
+        let start: u64 = p.i
+        while p.i < p.s.len() {
+            let b: u8 = p.s.byte(p.i)
+            if is_ws_byte(b) || b == 61u8 || b == 47u8 || b == 62u8 {
+                break
+            }
+            p.i = p.i + 1
+        }
+        if p.i == start {
+            fail p.error("bad attribute in <${tag}>")
+        }
+        let name: str = p.s[start..p.i].clone()
+        p.ws()
+        let value: Option<str> = .None
+        if p.i < p.s.len() && p.s.byte(p.i) == 61u8 {
+            p.i = p.i + 1
+            p.ws()
+            if p.i >= p.s.len() {
+                fail p.error("missing attribute value")
+            }
+            let q: u8 = p.s.byte(p.i)
+            if q == 34u8 || q == 39u8 {
+                p.i = p.i + 1
+                let end: Option<u64> = find_byte(p.s, q, p.i)
+                if end.is_none() {
+                    fail p.error("unterminated attribute value")
+                }
+                let e: u64 = end ?? 0
+                value = .Some(p.s[p.i..e].clone())
+                p.i = e + 1
+            } else {
+                let vstart: u64 = p.i
+                while p.i < p.s.len() {
+                    let b: u8 = p.s.byte(p.i)
+                    if is_ws_byte(b) || b == 62u8 {
+                        break
+                    }
+                    p.i = p.i + 1
+                }
+                value = .Some(p.s[vstart..p.i].clone())
+            }
+        }
+        attrs.push(Attr { name, value })
+    }
+    if self_closing || is_void_tag(tag) {
+        return Element { tag, attrs, children: [] }
+    }
+    let children: Vec<Node> = p.parse_nodes(false)?
+    if !p.starts("</") {
+        fail p.error("unclosed <${tag}>")
+    }
+    p.i = p.i + 2
+    let close_at: u64 = p.i
+    let close_name: str = p.tag_name() ?? ""
+    if close_name.len() == 0 || ascii_lower(close_name) != ascii_lower(tag) {
+        p.i = close_at
+        fail p.error("mismatched closing tag for <${tag}>")
+    }
+    p.ws()
+    if p.i >= p.s.len() || p.s.byte(p.i) != 62u8 {
+        fail p.error("expected > in </${tag}>")
+    }
+    p.i = p.i + 1
+    let grouped: Vec<Node> = group_text(move children)
+    Element { tag, attrs, children: grouped }
+}
+
+fn parse_template(src: str) -> Vec<Node> fails { WebcError } {
+    let p: Parser = Parser { s: src.clone(), i: 0 }
+    let nodes: Vec<Node> = p.parse_nodes(true)?
+    if p.i < p.s.len() {
+        fail p.error("unexpected content")
+    }
+    group_text(move nodes)
+}
+
+// ── Text grouping ───────────────────────────────────────────────────────────
+
+fn collapse_ws(s: str) -> str {
+    let out: str = ""
+    let in_ws: bool = false
+    let i: u64 = 0
+    let n: u64 = s.len()
+    while i < n {
+        let c: u8 = s.byte(i)
+        if is_ws_byte(c) {
+            if !in_ws {
+                out.push(" ")
+                in_ws = true
+            }
+            i = i + 1
+        } else {
+            let start: u64 = i
+            while i < n && !is_ws_byte(s.byte(i)) {
+                i = i + 1
+            }
+            out.push(s[start..i].clone())
+            in_ws = false
+        }
+    }
+    out
+}
+
+fn is_blank(s: str) -> bool {
+    let i: u64 = 0
+    while i < s.len() {
+        if !is_ws_byte(s.byte(i)) {
+            return false
+        }
+        i = i + 1
+    }
+    true
+}
+
+fn flush_text(mut out: Vec<Node>, move parts: Vec<Part>) {
+    let merged: Vec<Part> = []
+    for p in move parts {
+        if p.kind == 0u8 {
+            let v: str = collapse_ws(p.text)
+            if v.len() > 0 {
+                if merged.len() > 0 && merged[merged.len() - 1].kind == 0u8 {
+                    let last: u64 = merged.len() - 1
+                    merged[last].text.push(v)
+                } else {
+                    merged.push(Part { kind: 0u8, text: v })
+                }
+            }
+        } else {
+            merged.push(p)
+        }
+    }
+    if merged.len() == 0 {
+        return
+    }
+    let all_text: bool = true
+    for p in merged {
+        if p.kind != 0u8 {
+            all_text = false
+        }
+    }
+    if all_text {
+        let raw: str = merged[0].text.clone()
+        if !is_blank(raw) {
+            let ps: Vec<Part> = [Part { kind: 0u8, text: raw }]
+            out.push(Node.Text(TextGroup { parts: ps }))
+        }
+        return
+    }
+    let start: u64 = 0
+    let end: u64 = merged.len()
+    if merged[start].kind == 0u8 && is_blank(merged[start].text) {
+        start = start + 1
+    }
+    if end > start && merged[end - 1].kind == 0u8 && is_blank(merged[end - 1].text) {
+        end = end - 1
+    }
+    if start >= end {
+        return
+    }
+    let kept: bool = true
+    for j in start..end {
+        if merged[j].kind != 0u8 {
+            kept = false
+        }
+    }
+    let ps: Vec<Part> = []
+    if kept {
+        ps.push(Part { kind: 0u8, text: merged[start].text.clone() })
+    } else {
+        for j in start..end {
+            ps.push(Part { kind: merged[j].kind, text: merged[j].text.clone() })
+        }
+    }
+    out.push(Node.Text(TextGroup { parts: ps }))
+}
+
+fn group_text(move nodes: Vec<Node>) -> Vec<Node> {
+    let out: Vec<Node> = []
+    let pending: Vec<Part> = []
+    for node in move nodes {
+        match node {
+            .Text(tg) => {
+                for p in move tg.parts {
+                    pending.push(p)
+                }
+            },
+            .El(el) => {
+                flush_text(mut out, move pending)
+                pending = []
+                let grouped: Vec<Node> = group_text(move el.children)
+                out.push(Node.El(Element { tag: el.tag, attrs: el.attrs, children: grouped }))
+            },
+            .If(ifn) => {
+                flush_text(mut out, move pending)
+                pending = []
+                let then_g: Vec<Node> = group_text(move ifn.then)
+                let else_g: Vec<Node> = group_text(move ifn.otherwise)
+                out.push(Node.If(IfNode { cond: ifn.cond, then: then_g, otherwise: else_g }))
+            },
+        }
+    }
+    flush_text(mut out, move pending)
+    out
+}
+
+// ── Component metadata from the .blood file ─────────────────────────────────
+
+pub struct ComponentInfo {
+    pub ns: str,
+    pub struct_name: str,
+    pub members: Vec<str>,
+    pub signal_fields: Vec<str>,
+    pub component_path: str,
+}
+
+pub struct StructMatch {
+    pub name: str,
+    pub body: str,
+}
+
+fn find_namespace(src: str) -> str {
+    let n: u64 = src.len()
+    let i: u64 = 0
+    while i < n {
+        while i < n && is_ws_byte(src.byte(i)) {
+            i = i + 1
+        }
+        if starts_at(src, i, "namespace") {
+            let after: u64 = i + 9
+            if after < n && is_ws_byte(src.byte(after)) {
+                let j: u64 = after
+                while j < n && is_ws_byte(src.byte(j)) {
+                    j = j + 1
+                }
+                if j < n && (is_alpha_byte(src.byte(j)) || src.byte(j) == 95u8) {
+                    let begin: u64 = j
+                    j = j + 1
+                    while j < n && (is_word_byte(src.byte(j)) || src.byte(j) == 46u8) {
+                        j = j + 1
+                    }
+                    return src[begin..j].clone()
+                }
+            }
+        }
+        while i < n && src.byte(i) != 10u8 {
+            i = i + 1
+        }
+        if i < n {
+            i = i + 1
+        }
+    }
+    ""
+}
+
+fn find_struct(src: str) -> Option<StructMatch> {
+    let n: u64 = src.len()
+    let search: u64 = 0
+    while search < n {
+        let found: Option<u64> = find_str(src, "pub", search)
+        if found.is_none() {
+            return .None
+        }
+        let at: u64 = found ?? 0
+        let after_pub: u64 = at + 3
+        if after_pub < n && is_ws_byte(src.byte(after_pub)) {
+            let j: u64 = after_pub
+            while j < n && is_ws_byte(src.byte(j)) {
+                j = j + 1
+            }
+            if starts_at(src, j, "struct") && j + 6 < n && is_ws_byte(src.byte(j + 6)) {
+                let k: u64 = j + 6
+                while k < n && is_ws_byte(src.byte(k)) {
+                    k = k + 1
+                }
+                if k < n && (is_alpha_byte(src.byte(k)) || src.byte(k) == 95u8) {
+                    let name_start: u64 = k
+                    k = k + 1
+                    while k < n && is_word_byte(src.byte(k)) {
+                        k = k + 1
+                    }
+                    let name_end: u64 = k
+                    while k < n && is_ws_byte(src.byte(k)) {
+                        k = k + 1
+                    }
+                    if k < n && src.byte(k) == 123u8 {
+                        let body_start: u64 = k + 1
+                        let close: Option<u64> = find_byte(src, 125u8, body_start)
+                        if close.is_some() {
+                            let body_end: u64 = close ?? 0
+                            return .Some(StructMatch {
+                                name: src[name_start..name_end].clone(),
+                                body: src[body_start..body_end].clone(),
+                            })
+                        }
+                    }
+                }
+            }
+        }
+        search = at + 3
+    }
+    .None
+}
+
+fn parse_fields(body: str, mut members: Vec<str>, mut signals: Vec<str>) {
+    let n: u64 = body.len()
+    let pos: u64 = 0
+    while pos < n {
+        let line_end_opt: Option<u64> = find_byte(body, 10u8, pos)
+        let line_end: u64 = line_end_opt ?? n
+        let j: u64 = pos
+        while j < line_end && is_ws_byte(body.byte(j)) {
+            j = j + 1
+        }
+        let ok: bool = j < line_end
+        if ok && starts_at(body, j, "pub") && j + 3 < line_end && is_ws_byte(body.byte(j + 3)) {
+            j = j + 3
+            while j < line_end && is_ws_byte(body.byte(j)) {
+                j = j + 1
+            }
+        }
+        if ok && j < line_end && (is_alpha_byte(body.byte(j)) || body.byte(j) == 95u8) {
+            let name_start: u64 = j
+            j = j + 1
+            while j < line_end && is_word_byte(body.byte(j)) {
+                j = j + 1
+            }
+            let name_end: u64 = j
+            while j < line_end && is_ws_byte(body.byte(j)) {
+                j = j + 1
+            }
+            if j < line_end && body.byte(j) == 58u8 {
+                j = j + 1
+                while j < line_end && is_ws_byte(body.byte(j)) {
+                    j = j + 1
+                }
+                let type_start: u64 = j
+                let te: u64 = line_end
+                while te > type_start && is_ws_byte(body.byte(te - 1)) {
+                    te = te - 1
+                }
+                if te > type_start && body.byte(te - 1) == 44u8 {
+                    te = te - 1
+                    while te > type_start && is_ws_byte(body.byte(te - 1)) {
+                        te = te - 1
+                    }
+                }
+                if te > type_start {
+                    let fname: str = body[name_start..name_end].clone()
+                    let ftype: str = body[type_start..te].clone()
+                    add_unique(mut members, fname.clone())
+                    if ftype.contains("Signal") {
+                        add_unique(mut signals, fname)
+                    }
+                }
+            }
+        }
+        if line_end_opt.is_none() {
+            pos = n
+        } else {
+            pos = line_end + 1
+        }
+    }
+}
+
+fn parse_methods(src: str, struct_name: str, mut members: Vec<str>) {
+    let n: u64 = src.len()
+    let search: u64 = 0
+    while search < n {
+        let found: Option<u64> = find_str(src, "pub", search)
+        if found.is_none() {
+            return
+        }
+        let at: u64 = found ?? 0
+        let j: u64 = at + 3
+        if j < n && is_ws_byte(src.byte(j)) {
+            let k: u64 = j
+            while k < n && is_ws_byte(src.byte(k)) {
+                k = k + 1
+            }
+            if starts_at(src, k, "fn") && k + 2 < n && is_ws_byte(src.byte(k + 2)) {
+                let m: u64 = k + 2
+                while m < n && is_ws_byte(src.byte(m)) {
+                    m = m + 1
+                }
+                if starts_at(src, m, struct_name) {
+                    let after_name: u64 = m + struct_name.len()
+                    if after_name < n && src.byte(after_name) == 46u8 {
+                        let ms: u64 = after_name + 1
+                        if ms < n && (is_alpha_byte(src.byte(ms)) || src.byte(ms) == 95u8) {
+                            let me: u64 = ms + 1
+                            while me < n && is_word_byte(src.byte(me)) {
+                                me = me + 1
+                            }
+                            let method: str = src[ms..me].clone()
+                            add_unique(mut members, method)
+                        }
+                    }
+                }
+            }
+        }
+        search = at + 3
+    }
+}
+
+fn parse_component(path: str, src: str, explicit_ns: str, explicit_struct: str) -> ComponentInfo fails { WebcError } {
+    let ns: str = if explicit_ns.len() > 0 {
+        explicit_ns.clone()
+    } else {
+        let found: str = find_namespace(src)
+        if found.len() == 0 {
+            fail mkerr("${path}: no namespace; pass --namespace")
+        }
+        found
+    }
+    let sm_opt: Option<StructMatch> = find_struct(src)
+    if sm_opt.is_none() {
+        fail mkerr("${path}: no `pub struct Component { ... }`")
+    }
+    let sm: StructMatch = sm_opt ?? StructMatch { name: "", body: "" }
+    let struct_name: str = if explicit_struct.len() > 0 {
+        explicit_struct.clone()
+    } else {
+        sm.name.clone()
+    }
+    let members: Vec<str> = []
+    let signals: Vec<str> = []
+    parse_fields(sm.body, mut members, mut signals)
+    parse_methods(src, struct_name, mut members)
+    let component_path: str = "${ns}.${struct_name}"
+    ComponentInfo { ns, struct_name, members, signal_fields: signals, component_path }
+}
+
+// ── Expression translation ──────────────────────────────────────────────────
+
+fn translate_expr(raw: str, info: ComponentInfo) -> str fails { WebcError } {
+    if std.text.contains(raw, "$$event") {
+        fail mkerr("$$event is not supported in this spike")
+    }
+    let cleaned: str = std.text.trim(raw)
+    let eq1: str = std.text.replace(cleaned, "===", "==")
+    let s: str = std.text.replace(eq1, "!==", "!=")
+    let out: str = ""
+    let i: u64 = 0
+    let n: u64 = s.len()
+    while i < n {
+        let c: u8 = s.byte(i)
+        if c == 34u8 || c == 39u8 {
+            let q: u8 = c
+            let j: u64 = i + 1
+            while j < n {
+                let d: u8 = s.byte(j)
+                if d == 92u8 {
+                    j = j + 2
+                    continue
+                }
+                if d == q {
+                    j = j + 1
+                    break
+                }
+                j = j + 1
+            }
+            let end: u64 = if j > n { n } else { j }
+            let lit: str = s[i..end].clone()
+            if q == 39u8 {
+                let inner0: str = if lit.len() >= 2 {
+                    lit[1..lit.len() - 1].clone()
+                } else {
+                    ""
+                }
+                let inner1: str = std.text.replace(inner0, "\\\"", "\"")
+                let inner2: str = std.text.replace(inner1, "\"", "\\\"")
+                out.push("\"")
+                out.push(inner2)
+                out.push("\"")
+            } else {
+                out.push(lit)
+            }
+            i = end
+            continue
+        }
+        if is_alpha_byte(c) || c == 95u8 {
+            let j: u64 = i + 1
+            while j < n && is_word_byte(s.byte(j)) {
+                j = j + 1
+            }
+            let word: str = s[i..j].clone()
+            let prev_dot: bool = i > 0 && s.byte(i - 1) == 46u8
+            if is_expr_keyword(word) || prev_dot {
+                out.push(word)
+            } else if vec_has(info.members, word) {
+                out.push("a.counter.")
+                out.push(word)
+            } else {
+                out.push(word)
+            }
+            i = j
+            continue
+        }
+        std.text.push_byte(mut out, c)
+        i = i + 1
+    }
+    out
+}
+
+fn deps_for(raw: str, info: ComponentInfo) -> Vec<str> {
+    let found: Vec<str> = []
+    for sig in info.signal_fields {
+        if has_word(raw, sig) {
+            found.push(sig.clone())
+        }
+    }
+    found
+}
+
+// ── Blood string literals ───────────────────────────────────────────────────
+
+fn escape_blood_text(s: str) -> str {
+    let out: str = ""
+    let seg: u64 = 0
+    let i: u64 = 0
+    while i < s.len() {
+        let c: u8 = s.byte(i)
+        let special: bool = c == 92u8 || c == 34u8 || c == 10u8 || c == 9u8 || c == 36u8
+        if special {
+            if i > seg {
+                out.push(s[seg..i].clone())
+            }
+            if c == 92u8 {
+                out.push("\\\\")
+            } else if c == 34u8 {
+                out.push("\\\"")
+            } else if c == 10u8 {
+                out.push("\\n")
+            } else if c == 9u8 {
+                out.push("\\t")
+            } else {
+                out.push("$$$$")
+            }
+            seg = i + 1
+        }
+        i = i + 1
+    }
+    if seg < s.len() {
+        out.push(s[seg..s.len()].clone())
+    }
+    out
+}
+
+fn blood_string(s: str) -> str {
+    let out: str = "\""
+    out.push(escape_blood_text(s))
+    out.push("\"")
+    out
+}
+
+fn escape_interp_text(s: str) -> str {
+    escape_blood_text(s)
+}
+
+fn blood_expr_string(parts: Vec<Part>, info: ComponentInfo) -> str fails { WebcError } {
+    let out: str = "\""
+    for p in parts {
+        if p.kind == 0u8 {
+            out.push(escape_interp_text(p.text))
+        } else {
+            let expr: str = translate_expr(p.text, info)?
+            out.push("$${")
+            out.push(expr)
+            out.push("}")
+        }
+    }
+    out.push("\"")
+    out
+}
+
+fn py_repr_str(s: str) -> str {
+    let has_single: bool = std.text.contains(s, "'")
+    let has_double: bool = std.text.contains(s, "\"")
+    let quote: u8 = if has_single && !has_double { 34u8 } else { 39u8 }
+    let out: str = ""
+    std.text.push_byte(mut out, quote)
+    let i: u64 = 0
+    while i < s.len() {
+        let c: u8 = s.byte(i)
+        if c == 92u8 {
+            out.push("\\\\")
+        } else if c == quote {
+            std.text.push_byte(mut out, 92u8)
+            std.text.push_byte(mut out, quote)
+        } else if c == 10u8 {
+            out.push("\\n")
+        } else if c == 13u8 {
+            out.push("\\r")
+        } else if c == 9u8 {
+            out.push("\\t")
+        } else {
+            std.text.push_byte(mut out, c)
+        }
+        i = i + 1
+    }
+    std.text.push_byte(mut out, quote)
+    out
+}
+
+// ── Code generation ─────────────────────────────────────────────────────────
+
+pub struct Binding {
+    pub id: u64,
+    pub kind: str,
+    pub deps: Vec<str>,
+    pub body: str,
+}
+
+pub struct Handler {
+    pub id: u64,
+    pub event: str,
+    pub stmts: Vec<str>,
+}
+
+pub struct Codegen {
+    pub info: ComponentInfo,
+    pub scope: str,
+    pub html_path: str,
+    pub blood_path: str,
+    pub ui_fields: Vec<str>,
+    pub bindings: Vec<Binding>,
+    pub handlers: Vec<Handler>,
+    pub tmp_count: u64,
+}
+
+fn Codegen.new_tmp(mut cg: Codegen) -> str {
+    cg.tmp_count = cg.tmp_count + 1
+    "n${cg.tmp_count}"
+}
+
+fn Codegen.new_ui(mut cg: Codegen, stem: str) -> str {
+    let idx: u64 = cg.ui_fields.len()
+    let name: str = "${stem}_${idx}"
+    cg.ui_fields.push(name.clone())
+    name
+}
+
+fn Codegen.new_binding(mut cg: Codegen, kind: str, raw_exprs: Vec<str>, body: str) -> u64 {
+    let deps: Vec<str> = []
+    for raw in raw_exprs {
+        let ds: Vec<str> = deps_for(raw, cg.info)
+        for d in ds {
+            add_unique(mut deps, d)
+        }
+    }
+    let id: u64 = cg.bindings.len()
+    cg.bindings.push(Binding { id, kind: kind.clone(), deps, body: body.clone() })
+    id
+}
+
+fn Codegen.new_handler(mut cg: Codegen, event: str, raw: str) -> u64 fails { WebcError } {
+    let stmts: Vec<str> = []
+    let parts: Vec<str> = split_top_level(raw, 59u8)
+    for part in parts {
+        let s: str = std.text.trim(part)
+        if s.len() > 0 {
+            let t: str = translate_expr(s, cg.info)?
+            stmts.push(t)
+        }
+    }
+    let id: u64 = cg.handlers.len()
+    cg.handlers.push(Handler { id, event: event.clone(), stmts })
+    id
+}
+
+fn Codegen.emit_text(mut cg: Codegen, mut lines: Vec<str>, tg: TextGroup) -> str fails { WebcError } {
+    let t: str = cg.new_tmp()
+    let all_text: bool = true
+    for p in tg.parts {
+        if p.kind != 0u8 {
+            all_text = false
+        }
+    }
+    if all_text {
+        let static: str = ""
+        for p in tg.parts {
+            static.push(p.text.clone())
+        }
+        lines.push("let ${t}: u32 = web.Dom.text(${blood_string(static)})")
+        return t
+    }
+    let ui: str = cg.new_ui("text")
+    lines.push("let ${t}: u32 = web.Dom.text(\"\")")
+    lines.push("a.ui.${ui} = ${t}")
+    let interp: str = blood_expr_string(tg.parts, cg.info)?
+    let raw_exprs: Vec<str> = []
+    for p in tg.parts {
+        if p.kind == 1u8 {
+            raw_exprs.push(p.text.clone())
+        }
+    }
+    let body: str = "web.Dom.set_text(a.ui.${ui}, ${interp})"
+    cg.new_binding("text", raw_exprs, body)
+    t
+}
+
+fn Codegen.emit_if_node(mut cg: Codegen, mut lines: Vec<str>, node: IfNode, parent: str, handle_expr: str) -> () fails { WebcError } {
+    let cont: str = cg.new_tmp()
+    let thenw: str = cg.new_tmp()
+    let elsew: str = cg.new_tmp()
+    let then_ui: str = cg.new_ui("if")
+    let else_ui: str = cg.new_ui("if")
+    lines.push("let ${cont}: u32 = web.Dom.el(\"div\")")
+    lines.push("let ${thenw}: u32 = web.Dom.el(\"div\")")
+    lines.push("web.Dom.attr(${thenw}, \"data-wb-branch\", \"then\")")
+    lines.push("let ${elsew}: u32 = web.Dom.el(\"div\")")
+    lines.push("web.Dom.attr(${elsew}, \"data-wb-branch\", \"else\")")
+    lines.push("web.Dom.place(${cont}, ${thenw})")
+    lines.push("web.Dom.place(${cont}, ${elsew})")
+    lines.push("web.Dom.place(${parent}, ${cont})")
+    lines.push("a.ui.${then_ui} = ${thenw}")
+    lines.push("a.ui.${else_ui} = ${elsew}")
+    cg.emit_children_into(mut lines, node.then, thenw, handle_expr)?
+    cg.emit_children_into(mut lines, node.otherwise, elsew, handle_expr)?
+    let expr: str = translate_expr(node.cond, cg.info)?
+    let body: str = "if ${expr} {\n    web.Dom.remove_attr(a.ui.${then_ui}, \"hidden\")\n    web.Dom.attr(a.ui.${else_ui}, \"hidden\", \"\")\n} else {\n    web.Dom.attr(a.ui.${then_ui}, \"hidden\", \"\")\n    web.Dom.remove_attr(a.ui.${else_ui}, \"hidden\")\n}"
+    let raws: Vec<str> = [node.cond.clone()]
+    cg.new_binding("if", raws, body)
+    ()
+}
+
+fn Codegen.emit_children_into(mut cg: Codegen, mut lines: Vec<str>, nodes: Vec<Node>, parent: str, handle_expr: str) -> () fails { WebcError } {
+    for child in nodes {
+        match child {
+            .El(el) => {
+                let c: str = cg.emit_element(mut lines, el, handle_expr, false)?
+                lines.push("web.Dom.place(${parent}, ${c})")
+            },
+            .Text(tg) => {
+                let c: str = cg.emit_text(mut lines, tg)?
+                lines.push("web.Dom.place(${parent}, ${c})")
+            },
+            .If(ifn) => {
+                cg.emit_if_node(mut lines, ifn, parent, handle_expr)?
+            },
+        }
+    }
+    ()
+}
+
+fn Codegen.emit_element(mut cg: Codegen, mut lines: Vec<str>, el: Element, handle_expr: str, is_root: bool) -> str fails { WebcError } {
+    let n: str = cg.new_tmp()
+    lines.push("let ${n}: u32 = web.Dom.el(${blood_string(el.tag)})")
+    lines.push("web.Dom.attr(${n}, \"data-c\", ${blood_string(cg.scope)})")
+    if is_root {
+        lines.push("web.Dom.attr(${n}, \"data-host\", ${blood_string(cg.scope)})")
+    }
+    for attr in el.attrs {
+        let name: str = attr.name.clone()
+        if name.starts_with("[class.") && name.ends_with("]") {
+            let cls: str = name[7..name.len() - 1].clone()
+            match attr.value {
+                .None => {
+                    fail mkerr("[class.${cls}] needs an expression")
+                },
+                .Some(value) => {
+                    let ui: str = cg.new_ui("el")
+                    lines.push("a.ui.${ui} = ${n}")
+                    let expr: str = translate_expr(value, cg.info)?
+                    let body: str = "web.Dom.toggle_class(a.ui.${ui}, ${blood_string(cls)}, if ${expr} { true } else { false })"
+                    let raws: Vec<str> = [value.clone()]
+                    cg.new_binding("class", raws, body)
+                },
+            }
+        } else if name.starts_with("[") && name.ends_with("]") {
+            let attr_name: str = name[1..name.len() - 1].clone()
+            match attr.value {
+                .None => {
+                    fail mkerr("[${attr_name}] needs an expression")
+                },
+                .Some(value) => {
+                    let ui: str = cg.new_ui("el")
+                    lines.push("a.ui.${ui} = ${n}")
+                    let expr: str = translate_expr(value, cg.info)?
+                    let body: str = "if ${expr} {\n    web.Dom.attr(a.ui.${ui}, ${blood_string(attr_name)}, \"\")\n} else {\n    web.Dom.remove_attr(a.ui.${ui}, ${blood_string(attr_name)})\n}"
+                    let raws: Vec<str> = [value.clone()]
+                    cg.new_binding("attr", raws, body)
+                },
+            }
+        } else if name.starts_with("(") && name.ends_with(")") {
+            let event: str = name[1..name.len() - 1].clone()
+            match attr.value {
+                .None => {
+                    fail mkerr("(${event}) needs a handler")
+                },
+                .Some(value) => {
+                    let hid: u64 = cg.new_handler(event, value)?
+                    lines.push("web.Dom.on(${handle_expr}, ${n}, ${blood_string(event)}, ${hid}u32)")
+                },
+            }
+        } else if name.starts_with("[") || name.starts_with("(") || name.starts_with("*") {
+            fail mkerr("unsupported binding attribute ${py_repr_str(name)}")
+        } else {
+            let v: str = match attr.value {
+                .Some(x) => x.clone(),
+                .None => "",
+            }
+            lines.push("web.Dom.attr(${n}, ${blood_string(name)}, ${blood_string(v)})")
+        }
+    }
+    for child in el.children {
+        match child {
+            .El(child_el) => {
+                let c: str = cg.emit_element(mut lines, child_el, handle_expr, false)?
+                lines.push("web.Dom.place(${n}, ${c})")
+            },
+            .Text(tg) => {
+                let c: str = cg.emit_text(mut lines, tg)?
+                lines.push("web.Dom.place(${n}, ${c})")
+            },
+            .If(ifn) => {
+                cg.emit_if_node(mut lines, ifn, n, handle_expr)?
+            },
+        }
+    }
+    n
+}
+
+fn root_element(move tree: Vec<Node>) -> Element fails { WebcError } {
+    if tree.len() != 1 {
+        fail mkerr("component template must have exactly one root element")
+    }
+    for node in move tree {
+        match node {
+            .El(el) => {
+                return el
+            },
+            _ => (),
+        }
+    }
+    fail mkerr("component template must have exactly one root element")
+}
+
+fn push_block(mut out: str, text: str, indent: str) {
+    if text.len() == 0 {
+        return
+    }
+    let at_start: bool = true
+    let i: u64 = 0
+    while i < text.len() {
+        if at_start {
+            out.push(indent)
+            at_start = false
+        }
+        let c: u8 = text.byte(i)
+        std.text.push_byte(mut out, c)
+        if c == 10u8 {
+            at_start = true
+        }
+        i = i + 1
+    }
+    out.push("\n")
+}
+
+fn Codegen.generate(mut cg: Codegen, html_src: str) -> str fails { WebcError } {
+    let tree: Vec<Node> = parse_template(html_src)?
+    let root: Element = root_element(move tree)?
+    let build_lines: Vec<str> = []
+    let root_var: str = cg.emit_element(mut build_lines, root, "handle", true)?
+
+    let out: str = ""
+    out.push("// GENERATED by tools/webc.blood -- do not edit by hand.\n")
+    out.push("// Source: ${cg.html_path} + ${cg.blood_path}\n")
+    out.push("namespace blood_web.gen_${ascii_lower(cg.info.struct_name)}\n\n")
+    out.push("// -- Generated component runtime ---------------------------------------------\n\n")
+
+    out.push("@derive(Copy)\n")
+    out.push("priv struct Ui {\n")
+    if cg.ui_fields.len() == 0 {
+        out.push("    pad: u32,\n")
+    }
+    for f in cg.ui_fields {
+        out.push("    ${f}: u32,\n")
+    }
+    out.push("}\n\n")
+    out.push("priv fn ui_new() -> Ui {\n")
+    if cg.ui_fields.len() == 0 {
+        out.push("    Ui { pad: 0u32 }\n")
+    } else {
+        out.push("    Ui {\n")
+        for f in cg.ui_fields {
+            out.push("        ${f}: 0u32,\n")
+        }
+        out.push("    }\n")
+    }
+    out.push("}\n\n")
+
+    out.push("priv struct App {\n")
+    out.push("    counter: ${cg.info.component_path},\n")
+    out.push("    ui: Ui,\n")
+    out.push("    dirty: Vec<u32>,\n")
+    out.push("}\n\n")
+
+    for b in cg.bindings {
+        out.push("priv fn run_bind_${b.id}(a: App) needs { web.Js } {\n")
+        push_block(mut out, b.body, "    ")
+        out.push("}\n\n")
+    }
+
+    for h in cg.handlers {
+        out.push("priv fn run_handler_${h.id}(mut a: App) needs { web.Js } {\n")
+        for stmt in h.stmts {
+            out.push("    ${stmt}\n")
+        }
+        out.push("}\n\n")
+    }
+
+    out.push("priv fn flush(mut a: App) needs { web.Js } {\n")
+    for sig in cg.info.signal_fields {
+        out.push("    let pending_${sig}: Vec<u32> = a.counter.${sig}.take_pending()\n")
+        out.push("    for pid_${sig} in pending_${sig} {\n")
+        out.push("        a.dirty.push(pid_${sig})\n")
+        out.push("    }\n")
+    }
+    out.push("    while a.dirty.len() > 0 {\n")
+    out.push("        let id: u32 = a.dirty.pop() ?? 0u32\n")
+    out.push("        match id {\n")
+    for b in cg.bindings {
+        out.push("            ${b.id}u32 => run_bind_${b.id}(a),\n")
+    }
+    out.push("            _ => (),\n")
+    out.push("        }\n")
+    out.push("    }\n")
+    out.push("}\n\n")
+
+    out.push("priv fn dispatch(mut a: App, handler: u32) needs { web.Js } {\n")
+    out.push("    match handler {\n")
+    for h in cg.handlers {
+        out.push("        ${h.id}u32 => run_handler_${h.id}(mut a),\n")
+    }
+    out.push("        _ => (),\n")
+    out.push("    }\n")
+    out.push("    flush(mut a)\n")
+    out.push("}\n\n")
+
+    out.push("priv fn mount(mut a: App, handle: u64) needs { web.Js } {\n")
+    for b in cg.bindings {
+        for dep in b.deps {
+            out.push("    a.counter.${dep}.subscribe(${b.id}u32)\n")
+        }
+    }
+    for line in build_lines {
+        out.push("    ${line}\n")
+    }
+    for b in cg.bindings {
+        out.push("    run_bind_${b.id}(a)\n")
+    }
+    out.push("    web.Dom.mount(${root_var})\n")
+    out.push("}\n\n")
+
+    out.push("@export(\"web_mount\")\n")
+    out.push("pub fn web_mount() -> u64 needs { web.Js } {\n")
+    out.push("    let app: App = App { counter: ${cg.info.component_path}.new(), ui: ui_new(), dirty: [] }\n")
+    out.push("    let h: u64 = std.hot.box_new(app)\n")
+    out.push("    std.hot.with_box_mut(h) { mut a => mount(mut a, h) }\n")
+    out.push("    h\n")
+    out.push("}\n\n")
+
+    out.push("@export(\"web_event\")\n")
+    out.push("pub fn web_event(handle: u64, handler: u32) needs { web.Js } {\n")
+    out.push("    std.hot.with_box_mut(handle) { mut a => dispatch(mut a, handler) }\n")
+    out.push("}\n")
+    out
+}
+
+// ── Minimal CSS scoper (Angular "emulated" style) ───────────────────────────
+
+fn strip_css_comments(css: str) -> str {
+    let out: str = ""
+    let i: u64 = 0
+    while i < css.len() {
+        let open: Option<u64> = find_str(css, "/*", i)
+        if open.is_none() {
+            out.push(css[i..].clone())
+            break
+        }
+        let o: u64 = open ?? 0
+        out.push(css[i..o].clone())
+        let close: Option<u64> = find_str(css, "*/", o + 2)
+        if close.is_none() {
+            out.push(css[o..].clone())
+            break
+        }
+        i = (close ?? 0) + 2
+    }
+    out
+}
+
+fn split_selector_list(sel: str) -> Vec<str> {
+    let parts: Vec<str> = split_top_level(sel, 44u8)
+    let out: Vec<str> = []
+    for p in parts {
+        let t: str = std.text.trim(p)
+        if t.len() > 0 {
+            out.push(t)
+        }
+    }
+    out
+}
+
+fn scope_compound(comp: str, scope: str) -> str fails { WebcError } {
+    if comp.len() == 0 {
+        return ""
+    }
+    let host: str = "[data-host=\"${scope}\"]"
+    let scope_attr: str = "[data-c=\"${scope}\"]"
+    if comp.starts_with(":host") {
+        let rest: str = comp[5..comp.len()].clone()
+        if rest.starts_with("(") {
+            fail mkerr(":host(...) selector is not supported in the spike")
+        }
+        if rest.len() == 0 {
+            return host
+        }
+        let nested: str = scope_compound(rest, scope)?
+        let out: str = ""
+        out.push(host)
+        out.push(nested)
+        return out
+    }
+    let sq: i64 = 0
+    let par: i64 = 0
+    let quote: u8 = 0
+    let i: u64 = 0
+    while i < comp.len() {
+        let c: u8 = comp.byte(i)
+        if quote != 0 {
+            if c == quote {
+                quote = 0
+            }
+        } else if c == 34u8 || c == 39u8 {
+            quote = c
+        } else if c == 91u8 {
+            sq = sq + 1
+        } else if c == 93u8 {
+            sq = sq - 1
+        } else if c == 40u8 {
+            par = par + 1
+        } else if c == 41u8 {
+            par = par - 1
+        } else if c == 58u8 && sq == 0 && par == 0 {
+            let out: str = ""
+            out.push(comp[0..i].clone())
+            out.push(scope_attr)
+            out.push(comp[i..].clone())
+            return out
+        }
+        i = i + 1
+    }
+    let out: str = ""
+    out.push(comp.clone())
+    out.push(scope_attr)
+    out
+}
+
+fn scope_selector(sel: str, scope: str) -> str fails { WebcError } {
+    let tokens: Vec<(u8, str)> = []
+    let buf: str = ""
+    let sq: i64 = 0
+    let par: i64 = 0
+    let quote: u8 = 0
+    let i: u64 = 0
+    let n: u64 = sel.len()
+    while i < n {
+        let c: u8 = sel.byte(i)
+        if quote != 0 {
+            std.text.push_byte(mut buf, c)
+            if c == 92u8 && i + 1 < n {
+                std.text.push_byte(mut buf, sel.byte(i + 1))
+                i = i + 2
+                continue
+            }
+            if c == quote {
+                quote = 0
+            }
+            i = i + 1
+            continue
+        }
+        if c == 34u8 || c == 39u8 {
+            quote = c
+            std.text.push_byte(mut buf, c)
+        } else if c == 91u8 {
+            sq = sq + 1
+            std.text.push_byte(mut buf, c)
+        } else if c == 93u8 {
+            sq = sq - 1
+            std.text.push_byte(mut buf, c)
+        } else if c == 40u8 {
+            par = par + 1
+            std.text.push_byte(mut buf, c)
+        } else if c == 41u8 {
+            par = par - 1
+            std.text.push_byte(mut buf, c)
+        } else if sq == 0 && par == 0 && (is_ws_byte(c) || c == 62u8 || c == 43u8 || c == 126u8) {
+            if buf.len() > 0 {
+                tokens.push((0u8, buf))
+                buf = ""
+            }
+            let j: u64 = i
+            let comb: str = ""
+            while j < n {
+                let d: u8 = sel.byte(j)
+                if is_ws_byte(d) {
+                    j = j + 1
+                } else if d == 62u8 {
+                    comb = ">"
+                    j = j + 1
+                } else if d == 43u8 {
+                    comb = "+"
+                    j = j + 1
+                } else if d == 126u8 {
+                    comb = "~"
+                    j = j + 1
+                } else {
+                    break
+                }
+            }
+            if comb.len() == 0 {
+                comb = " "
+            }
+            tokens.push((1u8, comb))
+            i = j
+            continue
+        } else {
+            std.text.push_byte(mut buf, c)
+        }
+        i = i + 1
+    }
+    if buf.len() > 0 {
+        tokens.push((0u8, buf))
+    }
+    let res: str = ""
+    let limit: u64 = tokens.len()
+    let idx: u64 = 0
+    while idx < limit {
+        let kind: u8 = tokens[idx].0
+        let val: str = tokens[idx].1.clone()
+        let trailing_comb: bool = idx + 1 == limit && kind == 1u8
+        if !trailing_comb {
+            if kind == 0u8 {
+                let scoped: str = scope_compound(val, scope)?
+                res.push(scoped)
+            } else {
+                res.push(val)
+            }
+        }
+        idx = idx + 1
+    }
+    res
+}
+
+fn scope_selector_list(sel: str, scope: str) -> str fails { WebcError } {
+    let parts: Vec<str> = split_selector_list(sel)
+    let out: str = ""
+    let first: bool = true
+    for p in parts {
+        let scoped: str = scope_selector(p, scope)?
+        if !first {
+            out.push(", ")
+        }
+        out.push(scoped)
+        first = false
+    }
+    out
+}
+
+fn at_rule_name(prelude: str) -> str {
+    let k: u64 = 0
+    while k < prelude.len() && !is_ws_byte(prelude.byte(k)) {
+        k = k + 1
+    }
+    ascii_lower(prelude[0..k].clone())
+}
+
+fn is_recursive_at(name: str) -> bool {
+    name == "@media" || name == "@supports" || name == "@layer"
+        || name == "@container" || name == "@document"
+}
+
+fn append_chunk(mut out: str, mut first: bool, chunk: str) {
+    if !first {
+        out.push("\n")
+    }
+    out.push(chunk)
+    first = false
+}
+
+fn rewrite_block(src: str, scope: str) -> str fails { WebcError } {
+    let out: str = ""
+    let first: bool = true
+    let i: u64 = 0
+    let n: u64 = src.len()
+    while i < n {
+        while i < n && is_ws_byte(src.byte(i)) {
+            i = i + 1
+        }
+        if i >= n {
+            break
+        }
+        let start: u64 = i
+        let quote: u8 = 0
+        let depth_par: i64 = 0
+        while i < n {
+            let c: u8 = src.byte(i)
+            if quote != 0 {
+                if c == 92u8 {
+                    i = i + 2
+                    continue
+                }
+                if c == quote {
+                    quote = 0
+                }
+            } else if c == 34u8 || c == 39u8 {
+                quote = c
+            } else if c == 40u8 {
+                depth_par = depth_par + 1
+            } else if c == 41u8 {
+                depth_par = depth_par - 1
+            } else if c == 123u8 && depth_par == 0 {
+                break
+            } else if c == 59u8 && depth_par == 0 {
+                break
+            }
+            i = i + 1
+        }
+        let slice_end: u64 = if i > n { n } else { i }
+        let prelude: str = std.text.trim(src[start..slice_end].clone())
+        if i >= n {
+            break
+        }
+        if src.byte(i) == 59u8 {
+            let chunk: str = "${prelude};"
+            append_chunk(mut out, mut first, chunk)
+            i = i + 1
+            continue
+        }
+        // block: consume `{` and scan to the matching `}`
+        i = i + 1
+        let depth: i64 = 1
+        let bstart: u64 = i
+        quote = 0
+        while i < n && depth > 0 {
+            let c: u8 = src.byte(i)
+            if quote != 0 {
+                if c == 92u8 {
+                    i = i + 2
+                    continue
+                }
+                if c == quote {
+                    quote = 0
+                }
+            } else if c == 34u8 || c == 39u8 {
+                quote = c
+            } else if c == 123u8 {
+                depth = depth + 1
+            } else if c == 125u8 {
+                depth = depth - 1
+                if depth == 0 {
+                    break
+                }
+            }
+            i = i + 1
+        }
+        let bend: u64 = if i > n { n } else { i }
+        let body: str = src[bstart..bend].clone()
+        i = i + 1
+        let chunk: str = ""
+        if prelude.starts_with("@") {
+            let at_name: str = at_rule_name(prelude)
+            if is_recursive_at(at_name) {
+                let inner: str = rewrite_block(body, scope)?
+                chunk = "${prelude} {\n${inner}\n}"
+            } else {
+                chunk = "${prelude} {${body}}"
+            }
+        } else {
+            let scoped: str = scope_selector_list(prelude, scope)?
+            chunk = "${scoped} {${body}}"
+        }
+        append_chunk(mut out, mut first, chunk)
+    }
+    out
+}
+
+fn rewrite_css(css: str, scope: str) -> str fails { WebcError } {
+    let stripped: str = strip_css_comments(css)
+    let body: str = rewrite_block(stripped, scope)?
+    "${body}\n"
+}
+
+// ── CLI ─────────────────────────────────────────────────────────────────────
+
+pub struct Options {
+    pub component: str,
+    pub scope: str,
+    pub gen_dir: str,
+    pub css_out: str,
+    pub ns: str,
+    pub struct_override: str,
+}
+
+fn parse_args(args: Vec<str>) -> Options fails { WebcError } {
+    let component: str = ""
+    let scope: str = "c0"
+    let gen_dir: str = "gen"
+    let css_out: str = "dist"
+    let ns: str = ""
+    let struct_override: str = ""
+    let i: u64 = 0
+    while i < args.len() {
+        let a: str = args[i].clone()
+        if a == "--scope" || a == "--gen-dir" || a == "--css-out" || a == "--namespace" || a == "--struct" {
+            if i + 1 >= args.len() {
+                fail mkerr("argument ${a} needs a value")
+            }
+            let v: str = args[i + 1].clone()
+            if a == "--scope" {
+                scope = v
+            } else if a == "--gen-dir" {
+                gen_dir = v
+            } else if a == "--css-out" {
+                css_out = v
+            } else if a == "--namespace" {
+                ns = v
+            } else {
+                struct_override = v
+            }
+            i = i + 2
+            continue
+        }
+        if a.starts_with("--scope=") {
+            scope = a[8..a.len()].clone()
+            i = i + 1
+            continue
+        }
+        if a.starts_with("--gen-dir=") {
+            gen_dir = a[10..a.len()].clone()
+            i = i + 1
+            continue
+        }
+        if a.starts_with("--css-out=") {
+            css_out = a[10..a.len()].clone()
+            i = i + 1
+            continue
+        }
+        if a.starts_with("--namespace=") {
+            ns = a[12..a.len()].clone()
+            i = i + 1
+            continue
+        }
+        if a.starts_with("--struct=") {
+            struct_override = a[9..a.len()].clone()
+            i = i + 1
+            continue
+        }
+        if a.starts_with("-") {
+            fail mkerr("unknown option ${a}")
+        }
+        if component.len() > 0 {
+            fail mkerr("unexpected argument ${a}")
+        }
+        component = a
+        i = i + 1
+    }
+    if component.len() == 0 {
+        fail mkerr("missing component directory argument")
+    }
+    Options { component, scope, gen_dir, css_out, ns, struct_override }
+}
+
+fn strip_trailing_slashes(s: str) -> str {
+    let end: u64 = s.len()
+    while end > 0 && s.byte(end - 1) == 47u8 {
+        end = end - 1
+    }
+    s[0..end].clone()
+}
+
+fn basename(path: str) -> str {
+    let last: i64 = -1
+    let i: u64 = 0
+    while i < path.len() {
+        if path.byte(i) == 47u8 {
+            last = i.to_i64()
+        }
+        i = i + 1
+    }
+    if last < 0 {
+        return path.clone()
+    }
+    let start: u64 = (last + 1).to_u64()
+    path[start..path.len()].clone()
+}
+
+fn read_required(path: str) -> str needs { std.sys.Fs } fails { WebcError } {
+    let present: bool = std.sys.Fs.exists(path) ?? false
+    if !present {
+        fail mkerr("missing ${path}")
+    }
+    let text: str = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { .. } => {
+            fail mkerr("missing ${path}")
+        },
+        std.Malformed { .. } => {
+            fail mkerr("missing ${path}")
+        },
+    }
+    text
+}
+
+fn write_at(path: str, text: str) needs { std.sys.Fs } fails { WebcError } {
+    try {
+        std.sys.write_text(path, text)?
+    } catch {
+        std.sys.IoError { .. } => {
+            fail mkerr("cannot write ${path}")
+        },
+    }
+}
+
+fn say(line: str) needs { std.sys.Stdio } {
+    let s: str = "${line}\n"
+    let b: Vec<u8> = std.bytes.of_str(s)
+    std.sys.Stdio.write_out(b.view_of()) ?? ()
+}
+
+fn run(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { WebcError } {
+    let opts: Options = parse_args(args)?
+    let comp_dir: str = strip_trailing_slashes(opts.component)
+    if comp_dir.len() == 0 {
+        fail mkerr("invalid component directory")
+    }
+    let name: str = basename(comp_dir)
+    let html_path: str = "${comp_dir}/${name}.html"
+    let blood_path: str = "${comp_dir}/${name}.blood"
+    let css_path: str = "${comp_dir}/${name}.css"
+
+    let html_src: str = read_required(html_path)?
+    let blood_src: str = read_required(blood_path)?
+    let info: ComponentInfo = parse_component(blood_path, blood_src, opts.ns, opts.struct_override)?
+
+    let cg: Codegen = Codegen {
+        info,
+        scope: opts.scope.clone(),
+        html_path: html_path.clone(),
+        blood_path: blood_path.clone(),
+        ui_fields: [],
+        bindings: [],
+        handlers: [],
+        tmp_count: 0u64,
+    }
+    let code: str = cg.generate(html_src)?
+
+    std.sys.Fs.make_dir_all(opts.gen_dir) ?? ()
+    let gen_path: str = "${opts.gen_dir}/${name}.gen.blood"
+    write_at(gen_path, code)?
+    say("webc: ${html_path} -> ${gen_path}")
+
+    let has_css: bool = std.sys.Fs.exists(css_path) ?? false
+    if has_css {
+        let css_src: str = read_required(css_path)?
+        let scoped: str = rewrite_css(css_src, opts.scope)?
+        std.sys.Fs.make_dir_all(opts.css_out) ?? ()
+        let css_target: str = "${opts.css_out}/${name}.css"
+        write_at(css_target, scoped)?
+        say("webc: ${css_path} -> ${css_target} (scope ${opts.scope})")
+    }
+    0u8
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let args: Vec<str> = std.os.args()
+    let code: u8 = try {
+        run(args)?
+    } catch {
+        WebcError { message } => {
+            std.sys.Stdio.eprintln("webc: ${message}")
+            1u8
+        },
+    }
+    code
+}

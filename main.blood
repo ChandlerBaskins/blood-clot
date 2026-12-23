@@ -1,0 +1,5 @@
+/// Entry point for the Blood Web counter spike. The real exports (`web_mount`, `web_event`)
+/// live in the generated component file; this `main` only satisfies the cdylib entry.
+namespace blood_web
+
+pub fn main() -> u8 { 0 }

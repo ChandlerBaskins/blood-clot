@@ -1,0 +1,65 @@
+/// Browser DOM bridge. `Js` is the tiny set of JS imports (`env.dom_*`); `Dom` wraps them with
+/// `str`/`bool` so generated component code stays readable. Every node crosses as a `u32` handle
+/// into the JS runtime's node table; text crosses as UTF-8 bytes.
+namespace web
+
+extern service Js {
+    fn create_element(tag: [u8]) -> u32 = "dom_create_element";
+    fn create_text(text: [u8]) -> u32 = "dom_create_text";
+    fn append(parent: u32, child: u32) = "dom_append";
+    fn set_text(node: u32, text: [u8]) = "dom_set_text";
+    fn set_attr(node: u32, name: [u8], value: [u8]) = "dom_set_attr";
+    fn remove_attr(node: u32, name: [u8]) = "dom_remove_attr";
+    fn toggle_class(node: u32, name: [u8], on: u32) = "dom_toggle_class";
+    fn listen(app: u64, node: u32, event: [u8], handler: u32) = "dom_on";
+    fn mount(root: u32) = "dom_mount";
+    fn clear(node: u32) = "dom_clear";
+}
+
+pub fn Dom.el(tag: str) -> u32 needs { Js } {
+    let bytes: Vec<u8> = std.bytes.of_str(tag)
+    Js.create_element(bytes.view_of())
+}
+
+pub fn Dom.text(content: str) -> u32 needs { Js } {
+    let bytes: Vec<u8> = std.bytes.of_str(content)
+    Js.create_text(bytes.view_of())
+}
+
+pub fn Dom.place(parent: u32, child: u32) needs { Js } {
+    Js.append(parent, child)
+}
+
+pub fn Dom.set_text(node: u32, content: str) needs { Js } {
+    let bytes: Vec<u8> = std.bytes.of_str(content)
+    Js.set_text(node, bytes.view_of())
+}
+
+pub fn Dom.attr(node: u32, name: str, value: str) needs { Js } {
+    let n: Vec<u8> = std.bytes.of_str(name)
+    let v: Vec<u8> = std.bytes.of_str(value)
+    Js.set_attr(node, n.view_of(), v.view_of())
+}
+
+pub fn Dom.remove_attr(node: u32, name: str) needs { Js } {
+    let n: Vec<u8> = std.bytes.of_str(name)
+    Js.remove_attr(node, n.view_of())
+}
+
+pub fn Dom.toggle_class(node: u32, name: str, on: bool) needs { Js } {
+    let n: Vec<u8> = std.bytes.of_str(name)
+    Js.toggle_class(node, n.view_of(), if on { 1u32 } else { 0u32 })
+}
+
+pub fn Dom.on(app: u64, node: u32, event: str, handler: u32) needs { Js } {
+    let e: Vec<u8> = std.bytes.of_str(event)
+    Js.listen(app, node, e.view_of(), handler)
+}
+
+pub fn Dom.mount(root: u32) needs { Js } {
+    Js.mount(root)
+}
+
+pub fn Dom.clear(node: u32) needs { Js } {
+    Js.clear(node)
+}

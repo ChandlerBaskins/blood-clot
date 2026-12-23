@@ -1,0 +1,7 @@
+Package {
+    name: "blood_web"
+    version: "0.1.0"
+    entry: "blood_web.main"
+    caps: []
+    ffi: Ffi { symbols: ["dom_*", "web_*"] }
+}

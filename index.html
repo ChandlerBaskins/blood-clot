@@ -1,0 +1,31 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Blood Web — Counter</title>
+  <link rel="stylesheet" href="dist/counter.css">
+  <style>
+    html { color-scheme: dark; }
+    body {
+      margin: 0;
+      min-height: 100vh;
+      background:
+        radial-gradient(60rem 30rem at 50% -10%, #2a1417 0%, transparent 70%),
+        #120c0c;
+    }
+  </style>
+</head>
+<body>
+  <div id="app"></div>
+  <script type="module">
+    import { boot } from './js/runtime.js'
+    boot({ wasmUrl: './dist/app.wasm' }).catch((err) => {
+      console.error(err)
+      const pre = document.createElement('pre')
+      pre.textContent = String(err && err.stack || err)
+      document.body.append(pre)
+    })
+  </script>
+</body>
+</html>

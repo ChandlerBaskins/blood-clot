@@ -1,0 +1,5 @@
+Package {
+    name: "blood_webc"
+    version: "0.1.0"
+    entry: "blood_webc.main"
+}

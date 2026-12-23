@@ -1,0 +1,35 @@
+/// A reactive cell. Writing a changed value marks subscribed bindings pending; the generated
+/// app drains them after each event and reruns only the affected updates.
+namespace web
+
+pub struct Signal<T: Copy + Eq> {
+    priv value: T,
+    priv subs: Vec<u32> = [],
+    priv pending: Vec<u32> = [],
+}
+
+pub fn Signal.new<T: Copy + Eq>(value: T) -> Signal<T> {
+    Signal { value, subs: [], pending: [] }
+}
+
+pub fn Signal.get<T: Copy + Eq>(s: Signal<T>) -> T {
+    s.value
+}
+
+pub fn Signal.set<T: Copy + Eq>(mut s: Signal<T>, value: T) {
+    if s.value == value { return }
+    s.value = value
+    for id in s.subs {
+        s.pending.push(id)
+    }
+}
+
+pub fn Signal.subscribe<T: Copy + Eq>(mut s: Signal<T>, binding: u32) {
+    if !s.subs.contains(binding) {
+        s.subs.push(binding)
+    }
+}
+
+pub fn Signal.take_pending<T: Copy + Eq>(mut s: Signal<T>) -> Vec<u32> {
+    std.mem.take(mut s.pending)
+}

@@ -1,0 +1,27 @@
+/// Counter component state and logic. `count` is the only signal; the template compiler turns
+/// `counter.html` into bindings that read it and handlers that call these methods.
+namespace counter
+
+pub struct Counter {
+    pub count: web.Signal<u64>,
+}
+
+pub fn Counter.new() -> Counter {
+    Counter { count: web.Signal.new(0) }
+}
+
+pub fn Counter.increment(mut c: Counter) {
+    let n: u64 = c.count.get()
+    c.count.set(n + 1)
+}
+
+pub fn Counter.decrement(mut c: Counter) {
+    let n: u64 = c.count.get()
+    if n > 0 {
+        c.count.set(n - 1)
+    }
+}
+
+pub fn Counter.reset(mut c: Counter) {
+    c.count.set(0)
+}

@@ -1,0 +1,78 @@
+:host {
+  display: block;
+}
+
+.counter {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  max-width: 28rem;
+  margin: 3rem auto;
+  padding: 1.75rem 2rem;
+  color: #f4efe6;
+  background: #1c1414;
+  border: 1px solid #4a2226;
+  border-radius: 14px;
+  box-shadow: 0 18px 50px rgba(0, 0, 0, 0.45);
+}
+
+h1 {
+  margin: 0 0 1rem;
+  font-size: 1.1rem;
+  letter-spacing: 0.14em;
+  text-transform: uppercase;
+  color: #e05a5a;
+}
+
+.value {
+  margin: 0 0 1.25rem;
+  font-size: 2.6rem;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+}
+
+.value.bump {
+  color: #ff8b7b;
+}
+
+.actions {
+  display: flex;
+  gap: 0.6rem;
+  flex-wrap: wrap;
+}
+
+button {
+  padding: 0.55rem 0.95rem;
+  font: inherit;
+  color: #f4efe6;
+  background: #2b1c1e;
+  border: 1px solid #5c2b31;
+  border-radius: 8px;
+  cursor: pointer;
+}
+
+button:hover:not(:disabled) {
+  background: #3a2326;
+}
+
+button.primary {
+  background: #a6262f;
+  border-color: #d03b44;
+}
+
+button.primary:hover {
+  background: #c2313b;
+}
+
+button:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
+}
+
+button.ghost {
+  background: transparent;
+}
+
+.hint {
+  margin: 1.1rem 0 0;
+  color: #c8aaa1;
+  font-size: 0.9rem;
+}

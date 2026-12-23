@@ -1,0 +1,23 @@
+namespace web
+
+test "signal stores and notifies subscribers only on change" {
+    let s: Signal<u64> = Signal.new(0)
+    s.subscribe(7)
+    assert s.get() == 0
+    s.set(0)
+    let dirty: Vec<u32> = s.take_pending()
+    assert dirty.len() == 0
+    s.set(1)
+    assert s.get() == 1
+    let both: Vec<u32> = s.take_pending()
+    assert both.len() == 1 && both[0] == 7
+    assert s.take_pending().len() == 0
+    s.set(2)
+    s.set(2)
+    let twice: Vec<u32> = s.take_pending()
+    assert twice.len() == 1 && twice[0] == 7
+    s.subscribe(7)
+    s.set(3)
+    let again: Vec<u32> = s.take_pending()
+    assert again.len() == 1 && again[0] == 7
+}
